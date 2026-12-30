@@ -34,7 +34,7 @@ div[data-testid="stMetric"]{background:white;border:1px solid #e5eaf0;padding:13
 .small{font-size:.87rem;color:#64748b}
 </style>
 <div class="hero">
-<h1>Reporte Consolidado de Roles + Conciliación IESS · v19</h1>
+<h1>Reporte Consolidado de Roles + Conciliación IESS · v23</h1>
 <p>Gerentes · Administración · Operativos · IESS | Consulta, diferencias, cuadre y descarga mensual</p>
 </div>
 """, unsafe_allow_html=True)
@@ -74,7 +74,7 @@ def _df_to_json(df):
 
 
 def _df_from_json(txt):
-    d=pd.read_json(io.StringIO(txt),orient="split",convert_dates=True)
+    d=pd.read_json(io.StringIO(txt),orient="split",convert_dates=True,dtype={"Cédula":str,"Número Cuenta":str,"Código Banco":str})
     if "Fecha Ingreso" in d.columns:
         d["Fecha Ingreso"]=pd.to_datetime(d["Fecha Ingreso"],errors="coerce")
     for c in ["Fecha generación","Fecha pago","Vencimiento"]:
@@ -443,7 +443,7 @@ def export_bank_payment_txt(bank_df):
 
 def period_end(roles):
     for v in roles["Mes"].dropna().astype(str):
-        m=re.match(r"^(\\d{4})-(\\d{1,2})$",v.strip())
+        m=re.match(r"^(\d{4})-(\d{1,2})$",v.strip())
         if m:
             y,mo=map(int,m.groups()); return pd.Timestamp(y,mo,1)+pd.offsets.MonthEnd(0)
     return pd.Timestamp.today()+pd.offsets.MonthEnd(0)
@@ -461,12 +461,16 @@ def build_benefits(roles, iess):
     - IESS queda como fuente de auditoría, no reemplaza el valor del Rol para estas provisiones.
     """
     cierre=period_end(roles)
-    ii=iess.groupby('Cédula',as_index=False).agg({
-        'Sueldo IESS':'sum','Días IESS':'sum','Patronal IESS':'sum','Individual IESS':'sum'
-    })
-    b=roles.merge(ii,on='Cédula',how='left')
-    for c in ['Sueldo IESS','Días IESS','Patronal IESS','Individual IESS']:
-        b[c]=pd.to_numeric(b[c],errors='coerce').fillna(0.0)
+    audit_cols=['Sueldo IESS','Días IESS','Patronal IESS','Individual IESS']
+    if iess is None or iess.empty:
+        b=roles.copy()
+        for c in audit_cols:
+            b[c]=np.nan  # No disponible: nunca confundir con un aporte real de cero.
+    else:
+        ii=iess.groupby('Cédula',as_index=False).agg({c:'sum' for c in audit_cols})
+        b=roles.merge(ii,on='Cédula',how='left')
+        for c in audit_cols:
+            b[c]=pd.to_numeric(b[c],errors='coerce').fillna(0.0)
     b['Fecha Corte']=cierre
     b['Cumple 1 Año FR']=b['Fecha Ingreso'].notna() & (cierre >= b['Fecha Ingreso'] + pd.DateOffset(years=1))
 
@@ -1418,7 +1422,16 @@ def make_bi_pdf(ds1,ds2,ds3,ds4,ds5,ds6,mes):
         {"title":"6. Resumen de diferencias","df":ds6,"keys":["Tipo"],"max_cols":7},
     ],subtitle="Comparación directa Rol -> IESS -> Diferencia por Administrativos, Gerentes y Operativos.",page="A3")
 
-def export_excel(roles,summary,compare,diffs,benefits,planillas,plan_compare,accounting,payment_accounting,sim_iess):
+def report_status(has_iess, planillas):
+    has_paid=planillas is not None and not planillas.empty
+    return pd.DataFrame([
+        {"Módulo":"Nómina, beneficios y asiento 1","Estado":"GENERADO DESDE ROLES"},
+        {"Módulo":"Consolidado IESS, conciliación, diferencias y asiento 2","Estado":"DISPONIBLE" if has_iess else "PENDIENTE: CONSOLIDADO IESS NO CARGADO"},
+        {"Módulo":"Planillas pagadas","Estado":"ARCHIVO CARGADO" if has_paid else "PENDIENTE: ARCHIVO NO CARGADO"},
+        {"Módulo":"Conciliación de pagos y asiento 3","Estado":"DISPONIBLE" if has_iess and has_paid else "PENDIENTE: REQUIERE CONSOLIDADO Y PLANILLAS PAGADAS"},
+    ])
+
+def export_excel(roles,summary,compare,diffs,benefits,planillas,plan_compare,accounting,payment_accounting,sim_iess,has_iess=True):
     out=io.BytesIO()
     with pd.ExcelWriter(out,engine="xlsxwriter",datetime_format="dd/mm/yyyy") as writer:
         wb=writer.book
@@ -1448,73 +1461,89 @@ def export_excel(roles,summary,compare,diffs,benefits,planillas,plan_compare,acc
             ws.set_column(0,0,18); ws.set_column(1,1,10); ws.set_column(2,2,14); ws.set_column(3,3,36)
             ws.set_column(4,6,24); ws.set_column(7,28,16,money); ws.set_column(29,30,28,text)
 
-        for sheet,df in [("Rol vs IESS",compare),("Diferencias",diffs)]:
-            export=df.drop(columns=["_merge"],errors="ignore").copy()
-            export.to_excel(writer,sheet_name=sheet,index=False,startrow=2)
-            ws=writer.sheets[sheet]
-            ws.merge_range(0,0,0,max(1,len(export.columns)-1),sheet.upper(),title)
-            for j,c in enumerate(export.columns): ws.write(2,j,c,head)
-            ws.freeze_panes(3,0); ws.autofilter(2,0,2+len(export),len(export.columns)-1)
-            ws.set_column(0,0,15); ws.set_column(1,1,35); ws.set_column(2,4,22)
-            ws.set_column(5,len(export.columns)-1,18)
-            # conditional formatting on Estado
-            if "Estado" in export.columns and len(export):
-                ec=export.columns.get_loc("Estado")
-                ws.conditional_format(3,ec,2+len(export),ec,{"type":"text","criteria":"containing","value":"REVISAR","format":warn})
-                ws.conditional_format(3,ec,2+len(export),ec,{"type":"text","criteria":"containing","value":"CUADRA","format":ok})
-        sim_export=sim_iess.copy()
-        sim_export.to_excel(writer,sheet_name="Rol Simulado IESS",index=False,startrow=2)
-        ws=writer.sheets["Rol Simulado IESS"]
-        ws.merge_range(0,0,0,max(1,len(sim_export.columns)-1),"ROL SIMULADO CON VALORES IESS",title)
-        for j,c in enumerate(sim_export.columns): ws.write(2,j,c,head)
-        ws.freeze_panes(3,0); ws.autofilter(2,0,2+len(sim_export),max(0,len(sim_export.columns)-1))
-        ws.set_column(0,max(0,len(sim_export.columns)-1),18)
+        if has_iess:
+            for sheet,df in [("Rol vs IESS",compare),("Diferencias",diffs)]:
+                export=df.drop(columns=["_merge"],errors="ignore").copy()
+                export.to_excel(writer,sheet_name=sheet,index=False,startrow=2)
+                ws=writer.sheets[sheet]
+                ws.merge_range(0,0,0,max(1,len(export.columns)-1),sheet.upper(),title)
+                for j,c in enumerate(export.columns): ws.write(2,j,c,head)
+                ws.freeze_panes(3,0); ws.autofilter(2,0,2+len(export),len(export.columns)-1)
+                ws.set_column(0,0,15); ws.set_column(1,1,35); ws.set_column(2,4,22)
+                ws.set_column(5,len(export.columns)-1,18)
+                # conditional formatting on Estado
+                if "Estado" in export.columns and len(export):
+                    ec=export.columns.get_loc("Estado")
+                    ws.conditional_format(3,ec,2+len(export),ec,{"type":"text","criteria":"containing","value":"REVISAR","format":warn})
+                    ws.conditional_format(3,ec,2+len(export),ec,{"type":"text","criteria":"containing","value":"CUADRA","format":ok})
+            sim_export=sim_iess.copy()
+            sim_export.to_excel(writer,sheet_name="Rol Simulado IESS",index=False,startrow=2)
+            ws=writer.sheets["Rol Simulado IESS"]
+            ws.merge_range(0,0,0,max(1,len(sim_export.columns)-1),"ROL SIMULADO CON VALORES IESS",title)
+            for j,c in enumerate(sim_export.columns): ws.write(2,j,c,head)
+            ws.freeze_panes(3,0); ws.autofilter(2,0,2+len(sim_export),max(0,len(sim_export.columns)-1))
+            ws.set_column(0,max(0,len(sim_export.columns)-1),18)
 
-        # Reporte BI comparativo
-        ds1,ds2,ds3,ds4,ds5,ds6 = build_simplified_difference_report(sim_iess)
-        wsbi = wb.add_worksheet("Diferencias BI")
-        writer.sheets["Diferencias BI"] = wsbi
-        bi_title = wb.add_format({"bold":True,"font_size":14,"font_color":"#FFFFFF","bg_color":"#0B4F88","align":"center","border":1})
-        bi_head = wb.add_format({"bold":True,"font_color":"#FFFFFF","bg_color":"#0D5FA6","align":"center","border":1,"text_wrap":True})
-        bi_money = wb.add_format({"num_format":'$#,##0.00;[Red]-$#,##0.00',"border":1})
-        bi_num = wb.add_format({"num_format":'#,##0.00',"border":1})
-        bi_text = wb.add_format({"border":1})
-        bi_diff = wb.add_format({"bold":True,"num_format":'$#,##0.00;[Red]-$#,##0.00',"border":1,"bg_color":"#FFF2CC"})
-        bi_diff_num = wb.add_format({"bold":True,"num_format":'#,##0.00',"border":1,"bg_color":"#FFF2CC"})
-        wsbi.set_column(0,0,22)
+            # Reporte BI comparativo
+            ds1,ds2,ds3,ds4,ds5,ds6 = build_simplified_difference_report(sim_iess)
+            wsbi = wb.add_worksheet("Diferencias BI")
+            writer.sheets["Diferencias BI"] = wsbi
+            bi_title = wb.add_format({"bold":True,"font_size":14,"font_color":"#FFFFFF","bg_color":"#0B4F88","align":"center","border":1})
+            bi_head = wb.add_format({"bold":True,"font_color":"#FFFFFF","bg_color":"#0D5FA6","align":"center","border":1,"text_wrap":True})
+            bi_money = wb.add_format({"num_format":'$#,##0.00;[Red]-$#,##0.00',"border":1})
+            bi_num = wb.add_format({"num_format":'#,##0.00',"border":1})
+            bi_text = wb.add_format({"border":1})
+            bi_diff = wb.add_format({"bold":True,"num_format":'$#,##0.00;[Red]-$#,##0.00',"border":1,"bg_color":"#FFF2CC"})
+            bi_diff_num = wb.add_format({"bold":True,"num_format":'#,##0.00',"border":1,"bg_color":"#FFF2CC"})
+            wsbi.set_column(0,0,22)
 
-        r0 = 0
-        sections = [
-            ("1. SUELDO / MATERIA GRAVADA", ds1, False),
-            ("2. DÍAS ROL VS IESS", ds2, True),
-            ("3. BENEFICIOS PAGADOS — ROL VS IESS", ds3, False),
-            ("4. APORTES — ROL VS IESS", ds4, False),
-            ("5. BENEFICIOS ACUMULADOS — ROL VS IESS", ds5, False),
-            ("6. RESUMEN DE DIFERENCIAS", ds6, False),
-        ]
-        for ttl, dfx, is_days in sections:
-            wsbi.merge_range(r0,0,r0,max(1,len(dfx.columns)-1),ttl,bi_title); r0 += 1
-            for j,c in enumerate(dfx.columns):
-                wsbi.write(r0,j,c,bi_head)
-                wsbi.set_column(j,j,19 if j else 22)
-            r0 += 1
-            for _, rr in dfx.iterrows():
+            r0 = 0
+            sections = [
+                ("1. SUELDO / MATERIA GRAVADA", ds1, False),
+                ("2. DÍAS ROL VS IESS", ds2, True),
+                ("3. BENEFICIOS PAGADOS — ROL VS IESS", ds3, False),
+                ("4. APORTES — ROL VS IESS", ds4, False),
+                ("5. BENEFICIOS ACUMULADOS — ROL VS IESS", ds5, False),
+                ("6. RESUMEN DE DIFERENCIAS", ds6, False),
+            ]
+            for ttl, dfx, is_days in sections:
+                wsbi.merge_range(r0,0,r0,max(1,len(dfx.columns)-1),ttl,bi_title); r0 += 1
                 for j,c in enumerate(dfx.columns):
-                    if j == 0:
-                        wsbi.write(r0,j,str(rr[c]),bi_text)
-                    else:
-                        isdiff = ("Dif." in c or "Diferencia" in c)
-                        if is_days:
-                            fmt = bi_diff_num if isdiff else bi_num
-                        else:
-                            fmt = bi_diff if isdiff else bi_money
-                        wsbi.write_number(r0,j,float(rr[c]),fmt)
+                    wsbi.write(r0,j,c,bi_head)
+                    wsbi.set_column(j,j,19 if j else 22)
                 r0 += 1
-            r0 += 2
-        wsbi.freeze_panes(2,1)
+                for _, rr in dfx.iterrows():
+                    for j,c in enumerate(dfx.columns):
+                        if j == 0:
+                            wsbi.write(r0,j,str(rr[c]),bi_text)
+                        else:
+                            isdiff = ("Dif." in c or "Diferencia" in c)
+                            if is_days:
+                                fmt = bi_diff_num if isdiff else bi_num
+                            else:
+                                fmt = bi_diff if isdiff else bi_money
+                            wsbi.write_number(r0,j,float(rr[c]),fmt)
+                    r0 += 1
+                r0 += 2
+            wsbi.freeze_panes(2,1)
 
-        # Hojas adicionales
-        for sheet,df in [("IESS vs Planillas",plan_compare),("Planillas Pagadas",planillas),("Beneficios",benefits.drop(columns=["_Blank XIII","_Blank XIV","_Blank FR"],errors="ignore")),("Asiento Propuesto",accounting),("Pago IESS Real",payment_accounting)]:
+        # Hojas adicionales: omitir comparaciones sin datos oficiales.
+        status=report_status(has_iess,planillas)
+        status.to_excel(writer,sheet_name="Estado del reporte",index=False)
+        ws_status=writer.sheets["Estado del reporte"]
+        ws_status.set_column(0,0,58); ws_status.set_column(1,1,65)
+        for j,c in enumerate(status.columns): ws_status.write(0,j,c,head)
+        if not has_iess:
+            ws_res=writer.sheets["Resumen"]
+            ws_res.write(1,0,"SOLO ROLES - CONSOLIDADO IESS PENDIENTE",warn)
+        audit=["Sueldo IESS","Días IESS","Patronal IESS","Individual IESS","Base Beneficios IESS"]
+        ben_export=benefits.drop(columns=["_Blank XIII","_Blank XIV","_Blank FR"]+(audit if not has_iess else []),errors="ignore")
+        sheets=[("Beneficios",ben_export),("Asiento Propuesto",accounting)]
+        if has_iess and planillas is not None and not planillas.empty:
+            sheets += [("IESS vs Planillas",plan_compare),("Pago IESS Real",payment_accounting)]
+        if planillas is not None and not planillas.empty:
+            sheets += [("Planillas Pagadas",planillas)]
+        for sheet,df in sheets:
             df.to_excel(writer,sheet_name=sheet,index=False,startrow=2)
             ws=writer.sheets[sheet]
             ws.merge_range(0,0,0,max(1,len(df.columns)-1),sheet.upper(),title)
@@ -1557,25 +1586,35 @@ with st.sidebar:
 
     st.divider()
     st.header("Carga mensual")
-    st.caption("Sube los Roles y el Consolidado IESS para trabajar. El Reporte de Planillas Pagadas y el maestro de cuentas bancarias son opcionales.")
+    st.caption("Carga los tres Roles para generar los reportes. Consolidado IESS, planillas pagadas y maestro bancario son opcionales.")
     fger=st.file_uploader("1. Rol de Gerentes",type=["xlsx","xls"],key="ger")
     fad=st.file_uploader("2. Rol de Administración",type=["xlsx","xls"],key="adm")
     fop=st.file_uploader("3. Rol de Operativos",type=["xlsx","xls"],key="ope")
-    fiess=st.file_uploader("4. Consolidado IESS",type=["xlsx","xls"],key="iess")
+    fiess=st.file_uploader("4. Consolidado IESS (opcional)",type=["xlsx","xls"],key="iess")
     fplan=st.file_uploader("5. Reporte de Planillas IESS Pagadas (opcional)",type=["xlsx"],key="plan")
+    if fiess is None:
+        st.caption("Sin consolidado puedes descargar los roles y los reportes de nómina. La conciliación con IESS queda pendiente.")
     if fplan is None:
-        st.caption("Puedes continuar sin este archivo. Solo quedarán pendientes IESS vs Planillas y el Asiento 3 de pago.")
+        st.caption("Sin planillas pagadas queda pendiente la conciliación de pagos y el Asiento 3.")
     fbank=st.file_uploader("6. Maestro de Cuentas Bancarias (opcional)",type=["xlsx","xls"],key="bank_accounts")
     st.divider()
     st.caption("El cruce Rol vs IESS se realiza por cédula.")
+    update_saved_iess=bool(saved_snapshot) and (fiess is not None or fplan is not None) and st.checkbox(
+        f"Aplicar los archivos IESS/planillas cargados al mes abierto {saved_snapshot.get('period','')}",
+        key=f"update_saved_iess_{saved_snapshot.get('period','')}",help="Verifica que los archivos correspondan al mes abierto antes de marcar.")
+
 
 try:
     saved_snapshot=st.session_state.get("cenase_saved_snapshot")
     if saved_snapshot:
         roles=saved_snapshot["roles"].copy()
         iess=saved_snapshot["iess"].copy()
+        if update_saved_iess and fiess is not None:
+            iess=read_iess(fiess)
         planillas=saved_snapshot.get("planillas")
         planillas=planillas.copy() if planillas is not None else empty_planillas()
+        if update_saved_iess and fplan is not None:
+            planillas=read_planillas(fplan)
         bank_accounts=saved_snapshot.get("bank_accounts")
         if bank_accounts is not None:
             bank_accounts=bank_accounts.copy()
@@ -1583,14 +1622,14 @@ try:
             bank_accounts=read_bank_accounts(fbank)
         data_origin=f"GUARDADO · {saved_snapshot.get('period','')}"
     else:
-        if not (fger and fad and fop and fiess):
-            st.info("Carga los tres Roles y el Consolidado IESS, o abre un mes guardado, para generar el reporte. El Reporte de Planillas Pagadas es opcional.")
+        if not (fger and fad and fop):
+            st.info("Carga los tres Roles, o abre un mes guardado, para generar el reporte. El Consolidado IESS y las planillas pagadas son opcionales.")
             st.stop()
         ger=read_role(fger,"Gerentes")
         adm=read_role(fad,"Administrativos")
         ope=read_role(fop,"Operativos")
         roles=pd.concat([ger,adm,ope],ignore_index=True)
-        iess=read_iess(fiess)
+        iess=read_iess(fiess) if fiess is not None else pd.DataFrame(columns=IESS_CANON)
         planillas=read_planillas(fplan) if fplan is not None else empty_planillas()
         bank_accounts=read_bank_accounts(fbank) if fbank is not None else None
         data_origin="ARCHIVOS CARGADOS"
@@ -1601,13 +1640,15 @@ try:
         st.warning(f"Se detectaron {int(dup_mask.sum())} filas duplicadas. Se conservará una sola fila por trabajador.")
         roles = roles.drop_duplicates(subset=["Tipo Rol","Mes","Cédula"], keep="first").reset_index(drop=True)
 
-    comp=make_compare(roles,iess)
-    sim_iess=build_iess_simulated_role(roles,iess)
+    has_iess=not iess.empty
+    has_paid=planillas is not None and not planillas.empty
     benefits=build_benefits(roles,iess)
-    plan_compare=build_iess_plan_compare(iess,planillas)
     accounting=build_accounting(roles,iess,benefits,planillas)
-    employer_provision=build_employer_provision(roles,iess)
-    payment_accounting=build_payment_accounting(iess,planillas)
+    comp=make_compare(roles,iess) if has_iess else None
+    sim_iess=build_iess_simulated_role(roles,iess) if has_iess else None
+    employer_provision=build_employer_provision(roles,iess) if has_iess else None
+    plan_compare=build_iess_plan_compare(iess,planillas) if has_iess and has_paid else None
+    payment_accounting=build_payment_accounting(iess,planillas) if has_iess and has_paid else None
 except Exception as e:
     st.error(f"No pude procesar los datos: {e}")
     st.stop()
@@ -1622,7 +1663,14 @@ with st.sidebar:
     if storage_cfg:
         if st.button("💾 Guardar / actualizar mes",use_container_width=True,type="primary"):
             try:
+                # No sustituir accidentalmente un cierre con fuentes oficiales por una carga parcial.
+                if periodo_actual in saved_periods and (not has_iess or not has_paid):
+                    previous=storage_load(storage_cfg,periodo_actual)
+                    if (not has_iess and not previous["iess"].empty) or (not has_paid and not previous["planillas"].empty):
+                        raise ValueError("Este mes ya contiene archivos IESS/planillas guardados. Ábrelo desde el historial o vuelve a adjuntarlos antes de actualizar.")
                 storage_save(storage_cfg,periodo_actual,roles,iess,planillas,bank_accounts)
+                if saved_snapshot:
+                    st.session_state["cenase_saved_snapshot"]=_unpack_snapshot(_pack_snapshot(periodo_actual,roles,iess,planillas,bank_accounts))
                 st.success(f"{periodo_actual} guardado permanentemente.")
             except Exception as e:
                 st.error(f"No se pudo guardar: {e}")
@@ -1651,16 +1699,17 @@ total=pd.DataFrame([{"Tipo Rol":"TOTAL GENERAL","Empleados":len(roles),
 summary=pd.concat([grp,total],ignore_index=True)
 summary.columns=["Tipo de Rol","Empleados","Total Ingresos","Total Egresos","Neto a Recibir"]
 
-diffs=comp[comp["Estado"]=="REVISAR"].copy()
-missing_role=(comp["Presencia"]=="SOLO IESS").sum()
-missing_iess=(comp["Presencia"]=="SOLO ROL").sum()
-
+diffs=comp[comp["Estado"]=="REVISAR"].copy() if has_iess else None
+if not has_iess:
+    st.warning("REPORTE DE NÓMINA GENERADO SOLO CON ROLES. Consolidado IESS pendiente: no se calculan diferencias ni se presentan valores oficiales de IESS.")
+else:
+    st.success("Consolidado IESS disponible para conciliación.")
 a,b,c,d,e,f=st.columns(6)
 a.metric("Trabajadores Rol",roles["Cédula"].nunique())
-b.metric("Trabajadores IESS",iess["Cédula"].nunique())
-c.metric("Diferencias",len(diffs))
-d.metric("Solo en Rol",int(missing_iess))
-e.metric("Solo en IESS",int(missing_role))
+b.metric("Trabajadores IESS",iess["Cédula"].nunique() if has_iess else "Pendiente")
+c.metric("Diferencias",len(diffs) if has_iess else "Pendiente")
+d.metric("Solo en Rol",int((comp["Presencia"]=="SOLO ROL").sum()) if has_iess else "Pendiente")
+e.metric("Solo en IESS",int((comp["Presencia"]=="SOLO IESS").sum()) if has_iess else "Pendiente")
 f.metric("Neto Roles",fmt_money(roles["Neto a Recibir"].sum()))
 
 # Período para nombres de archivos PDF/Excel
@@ -1682,115 +1731,129 @@ with tabs[0]:
     p2.download_button("📄 Descargar Rol en PDF",pdf_rol_unificado,file_name=f"Rol_Pagos_CENASE_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_rol_unificado")
 
 with tabs[1]:
-    st.subheader("Conciliación individual Rol vs IESS")
-    st.caption("Base Rol IESS usa la columna BASE del rol; si está vacía usa SUELDO. Aporte individual Rol corresponde al descuento IESS del rol.")
+    if not has_iess:
+        st.info("Pendiente: carga el Consolidado IESS para habilitar este módulo.")
+    else:
+        st.subheader("Conciliación individual Rol vs IESS")
+        st.caption("Base Rol IESS usa la columna BASE del rol; si está vacía usa SUELDO. Aporte individual Rol corresponde al descuento IESS del rol.")
 
-    c1,c2,c3,c4=st.columns(4)
-    estado=c1.multiselect("Estado",["CUADRA","REVISAR"],default=["CUADRA","REVISAR"])
-    pres=c2.multiselect("Presencia",["ROL + IESS","SOLO ROL","SOLO IESS"],default=["ROL + IESS","SOLO ROL","SOLO IESS"])
-    rolopt=sorted(comp["Tipo Rol"].dropna().astype(str).unique())
-    rolfil=c3.multiselect("Tipo de rol",rolopt,default=rolopt)
-    q=c4.text_input("Nombre o cédula")
+        c1,c2,c3,c4=st.columns(4)
+        estado=c1.multiselect("Estado",["CUADRA","REVISAR"],default=["CUADRA","REVISAR"])
+        pres=c2.multiselect("Presencia",["ROL + IESS","SOLO ROL","SOLO IESS"],default=["ROL + IESS","SOLO ROL","SOLO IESS"])
+        rolopt=sorted(comp["Tipo Rol"].dropna().astype(str).unique())
+        rolfil=c3.multiselect("Tipo de rol",rolopt,default=rolopt)
+        q=c4.text_input("Nombre o cédula")
 
-    view=comp[comp["Estado"].isin(estado)&comp["Presencia"].isin(pres)&comp["Tipo Rol"].isin(rolfil)].copy()
-    if q.strip():
-        nq=norm(q)
-        view=view[view["Nombre"].map(norm).str.contains(nq,na=False)|view["Cédula"].astype(str).str.contains(q.strip(),na=False)]
+        view=comp[comp["Estado"].isin(estado)&comp["Presencia"].isin(pres)&comp["Tipo Rol"].isin(rolfil)].copy()
+        if q.strip():
+            nq=norm(q)
+            view=view[view["Nombre"].map(norm).str.contains(nq,na=False)|view["Cédula"].astype(str).str.contains(q.strip(),na=False)]
 
-    money_cols=["Base Rol IESS","Sueldo IESS","IESS","Individual IESS","Diferencia Aporte Individual",
-                "Patronal Esperado Rol 11.15%","Patronal IESS","Diferencia Aporte Patronal","Diferencia Base"]
-    pct_cols=["% Individual Rol","% Individual IESS","% Patronal IESS","Dif. % Individual vs 9.45","Dif. % Patronal vs 11.15"]
-    display_cols=["Estado","Presencia","Tipo Rol","Cédula","Nombre","Cargo","Puesto / Cliente",
-                  "Días Laborados","Días IESS","Diferencia Días",
-                  "Base Rol IESS","Sueldo IESS","Diferencia Base",
-                  "IESS","Individual IESS","Diferencia Aporte Individual",
-                  "% Individual Rol","% Individual IESS","Dif. % Individual vs 9.45",
-                  "Patronal Esperado Rol 11.15%","Patronal IESS","Diferencia Aporte Patronal",
-                  "% Patronal IESS","Dif. % Patronal vs 11.15","Rel. Trabajo"]
-    st.dataframe(view[display_cols],use_container_width=True,hide_index=True,
-        column_config={
-            **{x:st.column_config.NumberColumn(x,format="$ %.2f") for x in money_cols},
-            **{x:st.column_config.NumberColumn(x,format="%.2f %%") for x in pct_cols},
-            "Días Laborados":st.column_config.NumberColumn(format="%.0f"),
-            "Días IESS":st.column_config.NumberColumn(format="%.0f"),
-            "Diferencia Días":st.column_config.NumberColumn(format="%.0f"),
-        })
+        money_cols=["Base Rol IESS","Sueldo IESS","IESS","Individual IESS","Diferencia Aporte Individual",
+                    "Patronal Esperado Rol 11.15%","Patronal IESS","Diferencia Aporte Patronal","Diferencia Base"]
+        pct_cols=["% Individual Rol","% Individual IESS","% Patronal IESS","Dif. % Individual vs 9.45","Dif. % Patronal vs 11.15"]
+        display_cols=["Estado","Presencia","Tipo Rol","Cédula","Nombre","Cargo","Puesto / Cliente",
+                      "Días Laborados","Días IESS","Diferencia Días",
+                      "Base Rol IESS","Sueldo IESS","Diferencia Base",
+                      "IESS","Individual IESS","Diferencia Aporte Individual",
+                      "% Individual Rol","% Individual IESS","Dif. % Individual vs 9.45",
+                      "Patronal Esperado Rol 11.15%","Patronal IESS","Diferencia Aporte Patronal",
+                      "% Patronal IESS","Dif. % Patronal vs 11.15","Rel. Trabajo"]
+        st.dataframe(view[display_cols],use_container_width=True,hide_index=True,
+            column_config={
+                **{x:st.column_config.NumberColumn(x,format="$ %.2f") for x in money_cols},
+                **{x:st.column_config.NumberColumn(x,format="%.2f %%") for x in pct_cols},
+                "Días Laborados":st.column_config.NumberColumn(format="%.0f"),
+                "Días IESS":st.column_config.NumberColumn(format="%.0f"),
+                "Diferencia Días":st.column_config.NumberColumn(format="%.0f"),
+            })
 
-    pdf_view=make_pdf_report(f"ROL VS IESS - {mes_pdf}",[{"title":"Conciliación individual","df":view[display_cols],"keys":["Tipo Rol","Cédula","Nombre"],"max_cols":7}],subtitle="Detalle filtrado de conciliación individual Rol vs IESS.")
-    st.download_button("📄 Descargar Rol vs IESS en PDF",pdf_view,file_name=f"Rol_vs_IESS_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_rol_iess")
+        pdf_view=make_pdf_report(f"ROL VS IESS - {mes_pdf}",[{"title":"Conciliación individual","df":view[display_cols],"keys":["Tipo Rol","Cédula","Nombre"],"max_cols":7}],subtitle="Detalle filtrado de conciliación individual Rol vs IESS.")
+        st.download_button("📄 Descargar Rol vs IESS en PDF",pdf_view,file_name=f"Rol_vs_IESS_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_rol_iess")
 
 with tabs[2]:
-    st.subheader("Rol Simulado con valores reales del IESS")
-    st.caption("Reconstruye una nómina comparable usando materia gravada, días, aporte individual, patronal y CCC reales del IESS. Mantiene del Rol los descuentos y la modalidad mensual/acumulada de beneficios.")
-    s1,s2,s3,s4=st.columns(4)
-    sim_roles=sorted(sim_iess["Tipo Rol"].dropna().astype(str).unique())
-    sim_filter=s1.multiselect("Tipo de rol",sim_roles,default=sim_roles,key="sim_role")
-    sim_states=sorted(sim_iess["Estado Simulación"].dropna().astype(str).unique())
-    sim_state=s2.multiselect("Estado",sim_states,default=sim_states,key="sim_state")
-    sim_q=s3.text_input("Nombre / cédula",key="sim_q")
-    only_diff=s4.checkbox("Solo diferencias",value=False,key="sim_only_diff")
-    sv=sim_iess[sim_iess["Tipo Rol"].isin(sim_filter)&sim_iess["Estado Simulación"].isin(sim_state)].copy()
-    if sim_q.strip():
-        nq=norm(sim_q)
-        sv=sv[sv["Nombre"].map(norm).str.contains(nq,na=False)|sv["Cédula"].astype(str).str.contains(sim_q.strip(),na=False)]
-    if only_diff:
-        sv=sv[sv["Dif. Neto Rol vs Sim IESS"].abs()>0.05]
-    k1,k2,k3,k4=st.columns(4)
-    k1.metric("Trabajadores",len(sv)); k2.metric("Neto Rol",fmt_money(sv["Neto a Recibir"].sum())); k3.metric("Neto Simulado IESS",fmt_money(sv["Neto Simulado IESS"].sum())); k4.metric("Diferencia Neto",fmt_money(sv["Dif. Neto Rol vs Sim IESS"].sum()))
-    a1,a2,a3,a4=st.columns(4)
-    a1.metric("XIII acumulado IESS",fmt_money(sv["Décimo XIII Acumulado IESS"].sum()))
-    a2.metric("XIV acumulado IESS",fmt_money(sv["Décimo XIV Acumulado IESS"].sum()))
-    a3.metric("F.R. acumulado IESS",fmt_money(sv["Fondo Reserva Acumulado IESS"].sum()))
-    a4.metric("Total acumulado",fmt_money(sv["Total Beneficios Acumulados IESS"].sum()))
-    sim_cols=["Estado Simulación","Tipo Rol","Cédula","Nombre","Cargo","Puesto / Cliente","Días Laborados","Días IESS","Dif. Días Rol vs IESS","Materia Gravada Rol Calc","Sueldo IESS","Dif. Materia Gravada Rol vs IESS","Sueldo Base Simulado IESS","Sobretiempos Rol","Otros Ingresos Gravados Rol","Décimo Tercero","XIII Simulado IESS","Décimo XIII Pagado IESS","XIII Acumulado Rol","Décimo XIII Acumulado IESS","Dif. XIII Acumulado IESS - Rol","Dif. XIII Rol vs Sim IESS","Décimo Cuarto","XIV Simulado IESS","Décimo XIV Pagado IESS","XIV Acumulado Rol","Décimo XIV Acumulado IESS","Dif. XIV Acumulado IESS - Rol","Dif. XIV Rol vs Sim IESS","Fondo Reserva","FR Simulado IESS","Fondo Reserva Pagado IESS","FR Acumulado Rol","Fondo Reserva Acumulado IESS","Dif. FR Acumulado IESS - Rol","Total Beneficios Pagados IESS","Total Beneficios Acumulados IESS","Dif. Total Acumulados IESS - Rol","Dif. FR Rol vs Sim IESS","IESS","Individual IESS","Dif. Individual Rol vs IESS","Aporte Patronal Rol Calc 11.15%","Patronal IESS","Dif. Patronal Calc Rol vs IESS","SECAP-IECE Rol Calc 1%","Valor CCC","Dif. SECAP Calc Rol vs IESS","Total Ingresos","Total Ingresos Simulado IESS","Dif. Total Ingresos Rol vs Sim IESS","Total Egresos","Total Egresos Simulado IESS","Dif. Total Egresos Rol vs Sim IESS","Neto a Recibir","Neto Simulado IESS","Dif. Neto Rol vs Sim IESS"]
-    st.dataframe(sv[sim_cols],use_container_width=True,hide_index=True)
-    st.markdown("#### Resumen por grupo")
-    sim_summary=sv.groupby("Tipo Rol",as_index=False).agg(Trabajadores=("Cédula","count"),Materia_Gravada_Rol=("Materia Gravada Rol Calc","sum"),Materia_Gravada_IESS=("Sueldo IESS","sum"),Patronal_Rol_Calc=("Aporte Patronal Rol Calc 11.15%","sum"),Patronal_IESS=("Patronal IESS","sum"),SECAP_Rol_Calc=("SECAP-IECE Rol Calc 1%","sum"),CCC_IESS=("Valor CCC","sum"),Neto_Rol=("Neto a Recibir","sum"),Neto_Simulado_IESS=("Neto Simulado IESS","sum"),Diferencia_Neto=("Dif. Neto Rol vs Sim IESS","sum"))
-    st.dataframe(sim_summary,use_container_width=True,hide_index=True)
+    if not has_iess:
+        st.info("Pendiente: carga el Consolidado IESS para habilitar este módulo.")
+    else:
+        st.subheader("Rol Simulado con valores reales del IESS")
+        st.caption("Reconstruye una nómina comparable usando materia gravada, días, aporte individual, patronal y CCC reales del IESS. Mantiene del Rol los descuentos y la modalidad mensual/acumulada de beneficios.")
+        s1,s2,s3,s4=st.columns(4)
+        sim_roles=sorted(sim_iess["Tipo Rol"].dropna().astype(str).unique())
+        sim_filter=s1.multiselect("Tipo de rol",sim_roles,default=sim_roles,key="sim_role")
+        sim_states=sorted(sim_iess["Estado Simulación"].dropna().astype(str).unique())
+        sim_state=s2.multiselect("Estado",sim_states,default=sim_states,key="sim_state")
+        sim_q=s3.text_input("Nombre / cédula",key="sim_q")
+        only_diff=s4.checkbox("Solo diferencias",value=False,key="sim_only_diff")
+        sv=sim_iess[sim_iess["Tipo Rol"].isin(sim_filter)&sim_iess["Estado Simulación"].isin(sim_state)].copy()
+        if sim_q.strip():
+            nq=norm(sim_q)
+            sv=sv[sv["Nombre"].map(norm).str.contains(nq,na=False)|sv["Cédula"].astype(str).str.contains(sim_q.strip(),na=False)]
+        if only_diff:
+            sv=sv[sv["Dif. Neto Rol vs Sim IESS"].abs()>0.05]
+        k1,k2,k3,k4=st.columns(4)
+        k1.metric("Trabajadores",len(sv)); k2.metric("Neto Rol",fmt_money(sv["Neto a Recibir"].sum())); k3.metric("Neto Simulado IESS",fmt_money(sv["Neto Simulado IESS"].sum())); k4.metric("Diferencia Neto",fmt_money(sv["Dif. Neto Rol vs Sim IESS"].sum()))
+        a1,a2,a3,a4=st.columns(4)
+        a1.metric("XIII acumulado IESS",fmt_money(sv["Décimo XIII Acumulado IESS"].sum()))
+        a2.metric("XIV acumulado IESS",fmt_money(sv["Décimo XIV Acumulado IESS"].sum()))
+        a3.metric("F.R. acumulado IESS",fmt_money(sv["Fondo Reserva Acumulado IESS"].sum()))
+        a4.metric("Total acumulado",fmt_money(sv["Total Beneficios Acumulados IESS"].sum()))
+        sim_cols=["Estado Simulación","Tipo Rol","Cédula","Nombre","Cargo","Puesto / Cliente","Días Laborados","Días IESS","Dif. Días Rol vs IESS","Materia Gravada Rol Calc","Sueldo IESS","Dif. Materia Gravada Rol vs IESS","Sueldo Base Simulado IESS","Sobretiempos Rol","Otros Ingresos Gravados Rol","Décimo Tercero","XIII Simulado IESS","Décimo XIII Pagado IESS","XIII Acumulado Rol","Décimo XIII Acumulado IESS","Dif. XIII Acumulado IESS - Rol","Dif. XIII Rol vs Sim IESS","Décimo Cuarto","XIV Simulado IESS","Décimo XIV Pagado IESS","XIV Acumulado Rol","Décimo XIV Acumulado IESS","Dif. XIV Acumulado IESS - Rol","Dif. XIV Rol vs Sim IESS","Fondo Reserva","FR Simulado IESS","Fondo Reserva Pagado IESS","FR Acumulado Rol","Fondo Reserva Acumulado IESS","Dif. FR Acumulado IESS - Rol","Total Beneficios Pagados IESS","Total Beneficios Acumulados IESS","Dif. Total Acumulados IESS - Rol","Dif. FR Rol vs Sim IESS","IESS","Individual IESS","Dif. Individual Rol vs IESS","Aporte Patronal Rol Calc 11.15%","Patronal IESS","Dif. Patronal Calc Rol vs IESS","SECAP-IECE Rol Calc 1%","Valor CCC","Dif. SECAP Calc Rol vs IESS","Total Ingresos","Total Ingresos Simulado IESS","Dif. Total Ingresos Rol vs Sim IESS","Total Egresos","Total Egresos Simulado IESS","Dif. Total Egresos Rol vs Sim IESS","Neto a Recibir","Neto Simulado IESS","Dif. Neto Rol vs Sim IESS"]
+        st.dataframe(sv[sim_cols],use_container_width=True,hide_index=True)
+        st.markdown("#### Resumen por grupo")
+        sim_summary=sv.groupby("Tipo Rol",as_index=False).agg(Trabajadores=("Cédula","count"),Materia_Gravada_Rol=("Materia Gravada Rol Calc","sum"),Materia_Gravada_IESS=("Sueldo IESS","sum"),Patronal_Rol_Calc=("Aporte Patronal Rol Calc 11.15%","sum"),Patronal_IESS=("Patronal IESS","sum"),SECAP_Rol_Calc=("SECAP-IECE Rol Calc 1%","sum"),CCC_IESS=("Valor CCC","sum"),Neto_Rol=("Neto a Recibir","sum"),Neto_Simulado_IESS=("Neto Simulado IESS","sum"),Diferencia_Neto=("Dif. Neto Rol vs Sim IESS","sum"))
+        st.dataframe(sim_summary,use_container_width=True,hide_index=True)
 
-    st.markdown("#### Beneficios pagados vs acumulados por grupo")
-    acum_summary=sv.groupby("Tipo Rol",as_index=False).agg(
-        XIII_Pagado=("Décimo XIII Pagado IESS","sum"),
-        XIII_Acumulado=("Décimo XIII Acumulado IESS","sum"),
-        XIV_Pagado=("Décimo XIV Pagado IESS","sum"),
-        XIV_Acumulado=("Décimo XIV Acumulado IESS","sum"),
-        FR_Pagado=("Fondo Reserva Pagado IESS","sum"),
-        FR_Acumulado=("Fondo Reserva Acumulado IESS","sum"),
-        Total_Beneficios_Pagados=("Total Beneficios Pagados IESS","sum"),
-        Total_Beneficios_Acumulados=("Total Beneficios Acumulados IESS","sum")
-    )
-    st.dataframe(acum_summary,use_container_width=True,hide_index=True)
-    pdf_sim=make_pdf_report(f"ROL SIMULADO IESS - {mes_pdf}",[
-        {"title":"Detalle Rol Simulado IESS","df":sv[sim_cols],"keys":["Tipo Rol","Cédula","Nombre"],"max_cols":7},
-        {"title":"Resumen por grupo","df":sim_summary,"keys":["Tipo Rol"],"max_cols":7},
-        {"title":"Beneficios pagados vs acumulados","df":acum_summary,"keys":["Tipo Rol"],"max_cols":7},
-    ],subtitle="Nómina comparable usando valores reales del IESS y modalidades del Rol.",page="A3")
-    st.download_button("📄 Descargar Rol Simulado IESS en PDF",pdf_sim,file_name=f"Rol_Simulado_IESS_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_sim_iess")
+        st.markdown("#### Beneficios pagados vs acumulados por grupo")
+        acum_summary=sv.groupby("Tipo Rol",as_index=False).agg(
+            XIII_Pagado=("Décimo XIII Pagado IESS","sum"),
+            XIII_Acumulado=("Décimo XIII Acumulado IESS","sum"),
+            XIV_Pagado=("Décimo XIV Pagado IESS","sum"),
+            XIV_Acumulado=("Décimo XIV Acumulado IESS","sum"),
+            FR_Pagado=("Fondo Reserva Pagado IESS","sum"),
+            FR_Acumulado=("Fondo Reserva Acumulado IESS","sum"),
+            Total_Beneficios_Pagados=("Total Beneficios Pagados IESS","sum"),
+            Total_Beneficios_Acumulados=("Total Beneficios Acumulados IESS","sum")
+        )
+        st.dataframe(acum_summary,use_container_width=True,hide_index=True)
+        pdf_sim=make_pdf_report(f"ROL SIMULADO IESS - {mes_pdf}",[
+            {"title":"Detalle Rol Simulado IESS","df":sv[sim_cols],"keys":["Tipo Rol","Cédula","Nombre"],"max_cols":7},
+            {"title":"Resumen por grupo","df":sim_summary,"keys":["Tipo Rol"],"max_cols":7},
+            {"title":"Beneficios pagados vs acumulados","df":acum_summary,"keys":["Tipo Rol"],"max_cols":7},
+        ],subtitle="Nómina comparable usando valores reales del IESS y modalidades del Rol.",page="A3")
+        st.download_button("📄 Descargar Rol Simulado IESS en PDF",pdf_sim,file_name=f"Rol_Simulado_IESS_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_sim_iess")
 
 with tabs[3]:
-    st.subheader("Solo registros que requieren revisión")
-    x1,x2,x3,x4=st.columns(4)
-    x1.metric("Registros a revisar",len(diffs))
-    x2.metric("Dif. base total",fmt_money(diffs["Diferencia Base"].sum()))
-    x3.metric("Dif. aporte individual",fmt_money(diffs["Diferencia Aporte Individual"].sum()))
-    x4.metric("Dif. aporte patronal",fmt_money(diffs["Diferencia Aporte Patronal"].sum()))
-
-    if diffs.empty:
-        st.success("Todo cuadra entre Roles e IESS.")
+    if not has_iess:
+        st.info("Pendiente: carga el Consolidado IESS para habilitar este módulo.")
     else:
-        st.dataframe(diffs[["Presencia","Tipo Rol","Cédula","Nombre","Días Laborados","Días IESS","Diferencia Días",
-                            "Base Rol IESS","Sueldo IESS","Diferencia Base","IESS","Individual IESS",
-                            "Diferencia Aporte Individual","Patronal Esperado Rol 11.15%","Patronal IESS",
-                            "Diferencia Aporte Patronal","% Individual IESS","% Patronal IESS"]],
-                     use_container_width=True,hide_index=True)
+        st.subheader("Solo registros que requieren revisión")
+        x1,x2,x3,x4=st.columns(4)
+        x1.metric("Registros a revisar",len(diffs))
+        x2.metric("Dif. base total",fmt_money(diffs["Diferencia Base"].sum()))
+        x3.metric("Dif. aporte individual",fmt_money(diffs["Diferencia Aporte Individual"].sum()))
+        x4.metric("Dif. aporte patronal",fmt_money(diffs["Diferencia Aporte Patronal"].sum()))
 
-    diff_pdf_cols=["Presencia","Tipo Rol","Cédula","Nombre","Días Laborados","Días IESS","Diferencia Días","Base Rol IESS","Sueldo IESS","Diferencia Base","IESS","Individual IESS","Diferencia Aporte Individual","Patronal Esperado Rol 11.15%","Patronal IESS","Diferencia Aporte Patronal","% Individual IESS","% Patronal IESS"]
-    pdf_diffs=make_pdf_report(f"DIFERENCIAS A REVISAR - {mes_pdf}",[{"title":"Registros que requieren revisión","df":diffs[diff_pdf_cols] if not diffs.empty else pd.DataFrame(columns=diff_pdf_cols),"keys":["Tipo Rol","Cédula","Nombre"],"max_cols":7}],subtitle="Detalle de diferencias detectadas entre Rol e IESS.",page="A3")
-    st.download_button("📄 Descargar Diferencias en PDF",pdf_diffs,file_name=f"Diferencias_Rol_IESS_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_diffs")
+        if diffs.empty:
+            st.success("Todo cuadra entre Roles e IESS.")
+        else:
+            st.dataframe(diffs[["Presencia","Tipo Rol","Cédula","Nombre","Días Laborados","Días IESS","Diferencia Días",
+                                "Base Rol IESS","Sueldo IESS","Diferencia Base","IESS","Individual IESS",
+                                "Diferencia Aporte Individual","Patronal Esperado Rol 11.15%","Patronal IESS",
+                                "Diferencia Aporte Patronal","% Individual IESS","% Patronal IESS"]],
+                         use_container_width=True,hide_index=True)
+
+        diff_pdf_cols=["Presencia","Tipo Rol","Cédula","Nombre","Días Laborados","Días IESS","Diferencia Días","Base Rol IESS","Sueldo IESS","Diferencia Base","IESS","Individual IESS","Diferencia Aporte Individual","Patronal Esperado Rol 11.15%","Patronal IESS","Diferencia Aporte Patronal","% Individual IESS","% Patronal IESS"]
+        pdf_diffs=make_pdf_report(f"DIFERENCIAS A REVISAR - {mes_pdf}",[{"title":"Registros que requieren revisión","df":diffs[diff_pdf_cols] if not diffs.empty else pd.DataFrame(columns=diff_pdf_cols),"keys":["Tipo Rol","Cédula","Nombre"],"max_cols":7}],subtitle="Detalle de diferencias detectadas entre Rol e IESS.",page="A3")
+        st.download_button("📄 Descargar Diferencias en PDF",pdf_diffs,file_name=f"Diferencias_Rol_IESS_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_diffs")
 
 with tabs[4]:
     st.subheader("IESS vs Planillas Pagadas")
-    if planillas is None or planillas.empty:
+    if not has_iess:
+        st.info("Conciliación pendiente: falta el Consolidado IESS.")
+        if has_paid:
+            st.caption("Planillas recibidas; se muestran sin conciliar ni generar el asiento de pago.")
+            st.dataframe(planillas,use_container_width=True,hide_index=True)
+    elif not has_paid:
         st.warning("Reporte de Planillas IESS Pagadas no cargado. La APP continúa funcionando normalmente; esta conciliación y el Asiento 3 quedarán pendientes hasta que cargues el archivo.")
         st.markdown("#### Obligación según Consolidado IESS")
         iess_pending=pd.DataFrame([
@@ -1816,8 +1879,11 @@ with tabs[4]:
 
 with tabs[5]:
     st.subheader("Beneficios: pago mensual vs acumulación")
-    st.caption("Base principal: materia gravada IESS. Décimos: valor en rol = pago mensual; vacío = acumula. Fondo de Reserva: fórmula IESS/12 después de 1 año, con Operativos separados de Gerentes/Administrativos.")
+    st.caption("Base de cálculo: materia gravada y días del Rol. Los valores IESS se presentan solo como auditoría si están disponibles. Se mantienen las reglas de acumulación de CENASE.")
     bcols=["Tipo Rol","Cédula","Nombre","Fecha Ingreso","Sueldo IESS","Días IESS","XIII Causado","Modalidad XIII","XIII Pagado Rol","XIII Acumulado","XIV Causado","Modalidad XIV","XIV Pagado Rol","XIV Acumulado","Cumple 1 Año FR","Regla FR","Modalidad FR","FR Causado","FR Pagado Rol","FR Acumulado"]
+    if not has_iess:
+        bcols=[c for c in bcols if c not in ["Sueldo IESS","Días IESS"]]
+        bcols[4:4]=["Base Beneficios Rol","Días Laborados"]
     st.dataframe(benefits[bcols],use_container_width=True,hide_index=True)
     pdf_ben=make_pdf_report(f"BENEFICIOS - {mes_pdf}",[{"title":"Pago mensual vs acumulación","df":benefits[bcols],"keys":["Tipo Rol","Cédula","Nombre"],"max_cols":7}],subtitle="Décimos y Fondo de Reserva: pagado, acumulado y causación.",page="A3")
     st.download_button("📄 Descargar Beneficios en PDF",pdf_ben,file_name=f"Beneficios_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_beneficios")
@@ -1851,18 +1917,23 @@ with tabs[6]:
 
     # ----- ASIENTO 2 -----
     st.markdown("### 2️⃣ Asiento 2 — Provisión Patronal IESS + SECAP/IECE")
-    st.caption("Fuente: Consolidado IESS. Este asiento NO incluye aporte personal porque ya fue reconocido como descuento/pasivo en el Rol.")
-    st.dataframe(employer_provision,use_container_width=True,hide_index=True)
-    a2d=float(employer_provision['Debe'].sum()); a2h=float(employer_provision['Haber'].sum()); a2dif=round(a2d-a2h,2)
-    c1,c2,c3=st.columns(3)
-    c1.metric("Total Debe",fmt_money(a2d)); c2.metric("Total Haber",fmt_money(a2h)); c3.metric("Diferencia",fmt_money(a2dif))
-    if abs(a2dif)<=0.05: st.success("ASIENTO 2 CUADRADO ✓")
-    else: st.error("ASIENTO 2 NO CUADRA. Revisar Consolidado IESS.")
-    st.caption(f"Glosa: P/R PROVISIÓN DE APORTES PATRONALES IESS Y SECAP-IECE CORRESPONDIENTE AL PERÍODO {mes_pdf}.")
+    if not has_iess:
+        st.warning("PENDIENTE: se requiere el Consolidado IESS para generar la provisión patronal real.")
+    else:
+        st.caption("Fuente: Consolidado IESS. Este asiento NO incluye aporte personal porque ya fue reconocido como descuento/pasivo en el Rol.")
+        st.dataframe(employer_provision,use_container_width=True,hide_index=True)
+        a2d=float(employer_provision['Debe'].sum()); a2h=float(employer_provision['Haber'].sum()); a2dif=round(a2d-a2h,2)
+        c1,c2,c3=st.columns(3)
+        c1.metric("Total Debe",fmt_money(a2d)); c2.metric("Total Haber",fmt_money(a2h)); c3.metric("Diferencia",fmt_money(a2dif))
+        if abs(a2dif)<=0.05: st.success("ASIENTO 2 CUADRADO ✓")
+        else: st.error("ASIENTO 2 NO CUADRA. Revisar Consolidado IESS.")
+        st.caption(f"Glosa: P/R PROVISIÓN DE APORTES PATRONALES IESS Y SECAP-IECE CORRESPONDIENTE AL PERÍODO {mes_pdf}.")
 
     # ----- ASIENTO 3 -----
     st.markdown("### 3️⃣ Asiento 3 — Pago de Planillas IESS")
-    if planillas is None or planillas.empty:
+    if not has_iess:
+        st.warning("PENDIENTE: se requieren el Consolidado IESS y las planillas pagadas para generar el asiento de pago real.")
+    elif not has_paid:
         st.warning("PENDIENTE: no se cargó el Reporte de Planillas IESS Pagadas. Los Asientos 1 y 2 sí están completos; el Asiento 3 se generará cuando exista el pago real.")
         st.caption("No se crea ningún asiento de pago estimado ni se fuerza un valor contra Banco sin el reporte pagado.")
         plan_compare_display=plan_compare
@@ -1884,13 +1955,18 @@ with tabs[6]:
         st.caption("IESS por liquidar representa la diferencia necesaria para que el cruce de pasivos coincida con el pago real. Debe revisarse contra planillas complementarias, extensiones, juveniles u otros movimientos del período.")
 
     cont_sections=[
+        {"title":"Estado de los módulos","df":report_status(has_iess,planillas)},
         {"title":"ASIENTO 1 - Rol + beneficios acumulados","df":accounting,"max_cols":8},
         {"title":"Control beneficios acumulados","df":acc_preview,"max_cols":6},
-        {"title":"ASIENTO 2 - Provisión patronal IESS + SECAP/IECE","df":employer_provision,"max_cols":8},
-        {"title":"ASIENTO 3 - Pago de planillas IESS","df":payment_accounting,"max_cols":8},
-        {"title":"Conciliación Consolidado vs Planillas","df":plan_compare,"max_cols":8},
     ]
-    pdf_cont=make_pdf_report(f"CONTABILIDAD DE NÓMINA - {mes_pdf}",cont_sections,subtitle=("Tres asientos separados: Rol + acumulados, provisión patronal y pago IESS." if planillas is not None and not planillas.empty else "Asientos 1 y 2 completos. Asiento 3 pendiente por falta del Reporte de Planillas Pagadas."),page="A3")
+    if has_iess:
+        cont_sections.append({"title":"ASIENTO 2 - Provisión patronal IESS + SECAP/IECE","df":employer_provision,"max_cols":8})
+    if has_iess and has_paid:
+        cont_sections += [
+            {"title":"ASIENTO 3 - Pago de planillas IESS","df":payment_accounting,"max_cols":8},
+            {"title":"Conciliación Consolidado vs Planillas","df":plan_compare,"max_cols":8},
+        ]
+    pdf_cont=make_pdf_report(f"CONTABILIDAD DE NÓMINA - {mes_pdf}",cont_sections,subtitle=("Solo Roles: asientos 2 y 3 pendientes por falta del Consolidado IESS." if not has_iess else "Fuentes disponibles y estados pendientes indicados por separado."),page="A3")
     st.download_button("📄 Descargar Contabilidad en PDF",pdf_cont,file_name=f"Contabilidad_Nomina_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_contabilidad")
 
 with tabs[7]:
@@ -1916,99 +1992,122 @@ with tabs[7]:
 
 with tabs[8]:
     st.subheader("Cuadre general")
-    q1,q2,q3,q4=st.columns(4)
-    q1.metric("Base Rol",fmt_money(comp[comp["Presencia"]!="SOLO IESS"]["Base Rol IESS"].sum()))
-    q2.metric("Base IESS",fmt_money(iess["Sueldo IESS"].sum()))
-    q3.metric("Aporte individual Rol",fmt_money(roles["IESS"].sum()))
-    q4.metric("Aporte individual IESS",fmt_money(iess["Individual IESS"].sum()))
+    if not has_iess:
+        st.info("Control interno del Rol. Los aportes calculados son referenciales, no corresponden a una planilla oficial.")
+        cuadre_df=pd.DataFrame([
+            {"Concepto":"Ingresos del rol","Valor":roles["Total Ingresos"].sum()},
+            {"Concepto":"Egresos del rol","Valor":roles["Total Egresos"].sum()},
+            {"Concepto":"Neto del rol","Valor":roles["Neto a Recibir"].sum()},
+            {"Concepto":"Diferencia de control: ingresos - egresos - neto","Valor":roles["Total Ingresos"].sum()-roles["Total Egresos"].sum()-roles["Neto a Recibir"].sum()},
+            {"Concepto":"Aporte personal descontado en rol","Valor":roles["IESS"].sum()},
+            {"Concepto":"Patronal calculado en rol (referencial)","Valor":roles["Aporte Patronal Rol Calc 11.15%"].sum()},
+            {"Concepto":"SECAP/IECE calculado en rol (referencial)","Valor":roles["SECAP-IECE Rol Calc 1%"].sum()},
+        ])
+        st.dataframe(cuadre_df,use_container_width=True,hide_index=True)
+        pdf_cuadre=make_pdf_report(f"CUADRE DE ROLES - {mes_pdf}",[{"title":"Control de nómina","df":cuadre_df}],subtitle="Consolidado IESS pendiente. Los aportes calculados son referenciales.")
+        st.download_button("📄 Descargar Cuadre en PDF",pdf_cuadre,file_name=f"Cuadre_Roles_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_cuadre")
+    else:
+        q1,q2,q3,q4=st.columns(4)
+        q1.metric("Base Rol",fmt_money(comp[comp["Presencia"]!="SOLO IESS"]["Base Rol IESS"].sum()))
+        q2.metric("Base IESS",fmt_money(iess["Sueldo IESS"].sum()))
+        q3.metric("Aporte individual Rol",fmt_money(roles["IESS"].sum()))
+        q4.metric("Aporte individual IESS",fmt_money(iess["Individual IESS"].sum()))
 
-    st.markdown("#### Totales IESS")
-    t1,t2,t3,t4=st.columns(4)
-    t1.metric("Patronal IESS 11,15%",fmt_money(iess["Patronal IESS"].sum()))
-    t2.metric("Individual IESS 9,45%",fmt_money(iess["Individual IESS"].sum()))
-    t3.metric("Valor CCC",fmt_money(iess["Valor CCC"].sum()))
-    t4.metric("Total aporte",fmt_money(iess["Total Aporte IESS"].sum()))
-    cuadre_df=pd.DataFrame([
-        {"Concepto":"Base Rol","Valor":comp[comp["Presencia"]!="SOLO IESS"]["Base Rol IESS"].sum()},
-        {"Concepto":"Base IESS","Valor":iess["Sueldo IESS"].sum()},
-        {"Concepto":"Diferencia Base IESS - Rol","Valor":iess["Sueldo IESS"].sum()-comp[comp["Presencia"]!="SOLO IESS"]["Base Rol IESS"].sum()},
-        {"Concepto":"Aporte Individual Rol","Valor":roles["IESS"].sum()},
-        {"Concepto":"Aporte Individual IESS","Valor":iess["Individual IESS"].sum()},
-        {"Concepto":"Patronal IESS 11.15%","Valor":iess["Patronal IESS"].sum()},
-        {"Concepto":"Valor CCC","Valor":iess["Valor CCC"].sum()},
-        {"Concepto":"Total Aporte IESS","Valor":iess["Total Aporte IESS"].sum()},
-    ])
-    pdf_cuadre=make_pdf_report(f"CUADRE GENERAL - {mes_pdf}",[{"title":"Resumen de cuadre","df":cuadre_df,"max_cols":6}],subtitle="Totales generales Rol e IESS.")
-    st.download_button("📄 Descargar Cuadre en PDF",pdf_cuadre,file_name=f"Cuadre_General_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_cuadre")
+        st.markdown("#### Totales IESS")
+        t1,t2,t3,t4=st.columns(4)
+        t1.metric("Patronal IESS 11,15%",fmt_money(iess["Patronal IESS"].sum()))
+        t2.metric("Individual IESS 9,45%",fmt_money(iess["Individual IESS"].sum()))
+        t3.metric("Valor CCC",fmt_money(iess["Valor CCC"].sum()))
+        t4.metric("Total aporte",fmt_money(iess["Total Aporte IESS"].sum()))
+        cuadre_df=pd.DataFrame([
+            {"Concepto":"Base Rol","Valor":comp[comp["Presencia"]!="SOLO IESS"]["Base Rol IESS"].sum()},
+            {"Concepto":"Base IESS","Valor":iess["Sueldo IESS"].sum()},
+            {"Concepto":"Diferencia Base IESS - Rol","Valor":iess["Sueldo IESS"].sum()-comp[comp["Presencia"]!="SOLO IESS"]["Base Rol IESS"].sum()},
+            {"Concepto":"Aporte Individual Rol","Valor":roles["IESS"].sum()},
+            {"Concepto":"Aporte Individual IESS","Valor":iess["Individual IESS"].sum()},
+            {"Concepto":"Patronal IESS 11.15%","Valor":iess["Patronal IESS"].sum()},
+            {"Concepto":"Valor CCC","Valor":iess["Valor CCC"].sum()},
+            {"Concepto":"Total Aporte IESS","Valor":iess["Total Aporte IESS"].sum()},
+        ])
+        pdf_cuadre=make_pdf_report(f"CUADRE GENERAL - {mes_pdf}",[{"title":"Resumen de cuadre","df":cuadre_df,"max_cols":6}],subtitle="Totales generales Rol e IESS.")
+        st.download_button("📄 Descargar Cuadre en PDF",pdf_cuadre,file_name=f"Cuadre_General_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_cuadre")
 
 # ---------- DOWNLOAD ----------
 st.divider()
-excel=export_excel(roles,summary,comp,diffs,benefits,planillas,plan_compare,accounting,payment_accounting,sim_iess)
-mes=roles["Mes"].dropna().astype(str)
-mes=mes.iloc[0] if len(mes) else datetime.now().strftime("%Y-%m")
+excel=export_excel(roles,summary,comp,diffs,benefits,planillas,plan_compare,accounting,payment_accounting,sim_iess,has_iess)
+mes=mes_pdf
 d1,d2=st.columns(2)
-d1.download_button("⬇️ Descargar reporte completo Roles + IESS (Excel)",
-                   data=excel,file_name=f"Roles_vs_IESS_{mes}.xlsx",
+d1.download_button("⬇️ Descargar reporte completo Roles + IESS (Excel)" if has_iess else "⬇️ Descargar reporte de Roles (Excel)",
+                   data=excel,file_name=f"Roles_vs_IESS_{mes}.xlsx" if has_iess else f"Roles_SIN_IESS_{mes}.xlsx",
                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                    use_container_width=True)
-full_pdf=make_pdf_report(f"REPORTE MENSUAL ROLES + IESS - {mes_pdf}",[
-    {"title":"Resumen de Roles","df":summary,"keys":["Tipo Rol"],"max_cols":8},
-    {"title":"Rol vs IESS - diferencias","df":diffs.drop(columns=["_merge"],errors="ignore"),"keys":["Tipo Rol","Cédula","Nombre"],"max_cols":7},
-    {"title":"IESS vs Planillas","df":plan_compare,"max_cols":7},
-    {"title":"Asiento contable propuesto","df":accounting,"max_cols":8},
-],subtitle=("Reporte mensual integral de nómina, conciliación IESS, planillas y contabilidad." if planillas is not None and not planillas.empty else "Reporte mensual de nómina e IESS. Conciliación de planillas y Asiento 3 pendientes."),page="A3")
+full_sections=[
+    {"title":"Estado del reporte","df":report_status(has_iess,planillas)},
+    {"title":"Resumen de Roles","df":summary,"keys":["Tipo de Rol"],"max_cols":8},
+    {"title":"Asiento contable propuesto (Rol)","df":accounting,"max_cols":8},
+]
+if has_iess:
+    full_sections.append({"title":"Rol vs IESS - diferencias","df":diffs.drop(columns=["_merge"],errors="ignore"),"keys":["Tipo Rol","Cédula","Nombre"],"max_cols":7})
+else:
+    full_sections.append({"title":"Beneficios acumulados según Rol","df":acc_preview,"max_cols":6})
+if has_iess and has_paid:
+    full_sections.append({"title":"IESS vs Planillas","df":plan_compare,"max_cols":7})
+full_pdf=make_pdf_report(f"REPORTE MENSUAL ROLES + IESS - {mes_pdf}" if has_iess else f"REPORTE MENSUAL DE ROLES - {mes_pdf}",full_sections,subtitle=("Consolidado IESS NO CARGADO. Conciliación, diferencias y asientos 2 y 3 pendientes." if not has_iess else "Reporte mensual de nómina e IESS. Consulta el estado de cada módulo."),page="A3")
 d2.download_button("📄 Descargar reporte mensual completo (PDF)",
-                   data=full_pdf,file_name=f"Reporte_Mensual_Roles_IESS_{mes_pdf}.pdf",
+                   data=full_pdf,file_name=f"Reporte_Mensual_Roles_IESS_{mes_pdf}.pdf" if has_iess else f"Reporte_Mensual_Roles_SIN_IESS_{mes_pdf}.pdf",
                    mime="application/pdf",use_container_width=True)
 st.markdown('<p class="small">Ahora cada módulo tiene descarga PDF. También puedes generar el Rol Unificado mensual en un solo PDF desde Resumen Roles.</p>',unsafe_allow_html=True)
 
 with tabs[9]:
-    st.subheader("📊 Reporte BI de Diferencias Rol vs IESS")
-    st.caption("Comparación directa Rol → IESS → Diferencia. Las filas son los grupos de nómina y las columnas muestran los valores comparables.")
+    if not has_iess:
+        st.info("Pendiente: carga el Consolidado IESS para habilitar este módulo.")
+    else:
+        st.subheader("📊 Reporte BI de Diferencias Rol vs IESS")
+        st.caption("Comparación directa Rol → IESS → Diferencia. Las filas son los grupos de nómina y las columnas muestran los valores comparables.")
 
-    ds1,ds2,ds3,ds4,ds5,ds6 = build_simplified_difference_report(sim_iess)
+        ds1,ds2,ds3,ds4,ds5,ds6 = build_simplified_difference_report(sim_iess)
 
-    def show_bi_table(title, df, day_table=False):
-        st.markdown(f"#### {title}")
-        fmt = {}
-        for c in df.columns:
-            if c == "Tipo":
-                continue
-            if day_table:
-                fmt[c] = "{:,.2f}"
-            else:
-                fmt[c] = "${:,.2f}"
-        styled = df.style.format(fmt)
-        diff_cols = [c for c in df.columns if "Dif." in c or "Diferencia" in c]
-        if diff_cols:
-            styled = styled.set_properties(subset=diff_cols, **{"font-weight":"bold"})
-        st.dataframe(styled, use_container_width=True, hide_index=True)
+        def show_bi_table(title, df, day_table=False):
+            st.markdown(f"#### {title}")
+            fmt = {}
+            for c in df.columns:
+                if c == "Tipo":
+                    continue
+                if day_table:
+                    fmt[c] = "{:,.2f}"
+                else:
+                    fmt[c] = "${:,.2f}"
+            styled = df.style.format(fmt)
+            diff_cols = [c for c in df.columns if "Dif." in c or "Diferencia" in c]
+            if diff_cols:
+                styled = styled.set_properties(subset=diff_cols, **{"font-weight":"bold"})
+            st.dataframe(styled, use_container_width=True, hide_index=True)
 
-    show_bi_table("1. Sueldo / Materia gravada", ds1)
-    show_bi_table("2. Días Rol vs IESS", ds2, day_table=True)
-    show_bi_table("3. Beneficios pagados — Rol vs IESS", ds3)
-    show_bi_table("4. Aportes — Rol vs IESS", ds4)
-    show_bi_table("5. Beneficios acumulados — Rol vs IESS", ds5)
+        show_bi_table("1. Sueldo / Materia gravada", ds1)
+        show_bi_table("2. Días Rol vs IESS", ds2, day_table=True)
+        show_bi_table("3. Beneficios pagados — Rol vs IESS", ds3)
+        show_bi_table("4. Aportes — Rol vs IESS", ds4)
+        show_bi_table("5. Beneficios acumulados — Rol vs IESS", ds5)
 
-    st.markdown("#### 6. Resumen de diferencias")
-    resumen_fmt = {
-        "Dif. Sueldo":"${:,.2f}",
-        "Dif. Días":"{:,.2f}",
-        "Dif. Beneficios Pagados":"${:,.2f}",
-        "Dif. Aportes":"${:,.2f}",
-        "Dif. Acumulados":"${:,.2f}",
-    }
-    st.dataframe(
-        ds6.style.format(resumen_fmt).set_properties(
-            subset=["Dif. Sueldo","Dif. Días","Dif. Beneficios Pagados","Dif. Aportes","Dif. Acumulados"],
-            **{"font-weight":"bold"}
-        ),
-        use_container_width=True,
-        hide_index=True
-    )
-    st.info("En acumulados, el lado Rol y el lado IESS se calculan de forma independiente. Por eso una diferencia $0,00 significa que realmente cuadran, no que se está comparando IESS contra sí mismo.")
-    pdf_bi=make_bi_pdf(ds1,ds2,ds3,ds4,ds5,ds6,mes_pdf)
-    st.download_button("📄 Descargar Reporte BI en PDF",pdf_bi,file_name=f"Reporte_BI_Diferencias_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_bi")
+        st.markdown("#### 6. Resumen de diferencias")
+        resumen_fmt = {
+            "Dif. Sueldo":"${:,.2f}",
+            "Dif. Días":"{:,.2f}",
+            "Dif. Beneficios Pagados":"${:,.2f}",
+            "Dif. Aportes":"${:,.2f}",
+            "Dif. Acumulados":"${:,.2f}",
+        }
+        st.dataframe(
+            ds6.style.format(resumen_fmt).set_properties(
+                subset=["Dif. Sueldo","Dif. Días","Dif. Beneficios Pagados","Dif. Aportes","Dif. Acumulados"],
+                **{"font-weight":"bold"}
+            ),
+            use_container_width=True,
+            hide_index=True
+        )
+        st.info("En acumulados, el lado Rol y el lado IESS se calculan de forma independiente. Por eso una diferencia $0,00 significa que realmente cuadran, no que se está comparando IESS contra sí mismo.")
+        pdf_bi=make_bi_pdf(ds1,ds2,ds3,ds4,ds5,ds6,mes_pdf)
+        st.download_button("📄 Descargar Reporte BI en PDF",pdf_bi,file_name=f"Reporte_BI_Diferencias_{mes_pdf}.pdf",mime="application/pdf",use_container_width=True,key="pdf_bi")
 
 with tabs[10]:
     st.subheader("💵 Plantilla de pago de nómina al banco")
